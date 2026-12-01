@@ -87,18 +87,178 @@ def get_query_stats(client):
         SORT_STAGE
     ])
 
-    query_stats = defaultdict(list)
-    for doc in cursor:
+    # First, collect all query stats
+    all_query_stats = list(cursor)
+    
+    if not all_query_stats:
+        return {"error": "empty_query_stats"}
+    
+    # Group query stats by namespace + command + fields combination
+    grouped_stats = {}
+    
+    for doc in all_query_stats:
         query_shape = doc['key']['queryShape']
         db_name = query_shape['cmdNs']['db']
         coll_name = query_shape['cmdNs']['coll']
         namespace = f"{db_name}.{coll_name}"
-        query_stats[namespace].append(doc)
+        
+        # Extract command
+        command = query_shape.get('command', 'unknown')
+        
+        # Extract fields from the query shape
+        fields = []
+        if command == 'find':
+            # For find operations, extract field names from filter
+            filter_doc = query_shape.get('filter', {})
+            fields = extract_field_names(filter_doc)
+        elif command == 'aggregate':
+            # For aggregate operations, extract field names from pipeline
+            pipeline = query_shape.get('pipeline', [])
+            for stage in pipeline:
+                if '$match' in stage:
+                    fields.extend(extract_field_names(stage['$match']))
+                if '$group' in stage:
+                    fields.extend(extract_field_names(stage['$group']))
+                if '$project' in stage:
+                    fields.extend(extract_field_names(stage['$project']))
+                if '$sort' in stage:
+                    fields.extend(extract_field_names(stage['$sort']))
+        
+        # Remove duplicates and sort fields for consistent ordering
+        fields = sorted(list(set(fields)))
+        fields_str = ", ".join(fields)
+        
+        # Create a unique key for this query shape
+        shape_key = f"{namespace}|{command}|{fields_str}"
+        
+        if shape_key not in grouped_stats:
+            grouped_stats[shape_key] = []
+        
+        grouped_stats[shape_key].append(doc)
+    
+    # Combine stats for each unique query shape
+    combined_stats = {}
+    
+    for shape_key, docs in grouped_stats.items():
+        namespace = shape_key.split('|')[0]
+        
+        if namespace not in combined_stats:
+            combined_stats[namespace] = []
+        
+        # If there's only one doc for this shape, use it as is
+        if len(docs) == 1:
+            combined_stats[namespace].append(docs[0])
+        else:
+            # Combine multiple docs for the same shape
+            combined_doc = combine_query_stats(docs)
+            combined_stats[namespace].append(combined_doc)
+    
+    return combined_stats
 
-    if not query_stats:
-        return {"error": "empty_query_stats"}
+@safe_execute
+def extract_field_names(doc, prefix=""):
+    """
+    Extract field names from a query document
+    """
+    fields = []
+    
+    if not isinstance(doc, dict):
+        return fields
+    
+    for key, value in doc.items():
+        # Skip MongoDB operators
+        if key.startswith('$'):
+            # Handle special case of $and and $or
+            if key in ['$and', '$or']:
+                if isinstance(value, list):
+                    for item in value:
+                        fields.extend(extract_field_names(item, prefix))
+            continue
+        
+        # Add the field name (with prefix if applicable)
+        field_name = f"{prefix}{key}" if prefix else key
+        if field_name not in fields:
+            fields.append(field_name)
+        
+        # Recursively extract fields from nested documents
+        if isinstance(value, dict):
+            nested_prefix = f"{field_name}." if field_name else ""
+            fields.extend(extract_field_names(value, nested_prefix))
+    
+    return fields
 
-    return query_stats
+@safe_execute
+def combine_query_stats(docs):
+    """
+    Combine multiple query stat documents for the same shape
+    """
+    if not docs:
+        return None
+    
+    # Start with a copy of the first document
+    combined = docs[0].copy()
+    
+    # Calculate the total execution count
+    total_exec_count = sum(doc.get('metrics', {}).get('exec', {}).get('count', 0) for doc in docs)
+    
+    # Calculate weighted averages for execution time
+    total_exec_time_weighted = 0
+    for doc in docs:
+        exec_count = doc.get('metrics', {}).get('exec', {}).get('count', 0)
+        avg_time = doc.get('metrics', {}).get('exec', {}).get('time', {}).get('avg', 0)
+        total_exec_time_weighted += exec_count * avg_time
+    
+    avg_exec_time = total_exec_time_weighted / total_exec_count if total_exec_count > 0 else 0
+    
+    # Find the latest execution time
+    max_last_exec_time = max(doc.get('metrics', {}).get('exec', {}).get('time', {}).get('last', 0) for doc in docs)
+    
+    # Calculate weighted averages for docs examined/returned ratio
+    total_docs_examined_weighted = 0
+    total_docs_returned_weighted = 0
+    
+    for doc in docs:
+        exec_count = doc.get('metrics', {}).get('exec', {}).get('count', 0)
+        docs_examined = doc.get('metrics', {}).get('exec', {}).get('docsExamined', {}).get('avg', 0)
+        docs_returned = doc.get('metrics', {}).get('exec', {}).get('docsReturned', {}).get('avg', 0)
+        
+        total_docs_examined_weighted += exec_count * docs_examined
+        total_docs_returned_weighted += exec_count * docs_returned
+    
+    avg_docs_examined = total_docs_examined_weighted / total_exec_count if total_exec_count > 0 else 0
+    avg_docs_returned = total_docs_returned_weighted / total_exec_count if total_exec_count > 0 else 0
+    
+    # Determine if any of the combined queries used sort or disk
+    used_sort = any(doc.get('metrics', {}).get('exec', {}).get('usedSort', False) for doc in docs)
+    used_disk = any(doc.get('metrics', {}).get('exec', {}).get('usedDisk', False) for doc in docs)
+    
+    # Find the earliest first seen and latest last seen times
+    first_seen_times = [doc.get('metrics', {}).get('firstSeen', None) for doc in docs if doc.get('metrics', {}).get('firstSeen')]
+    last_seen_times = [doc.get('metrics', {}).get('lastSeen', None) for doc in docs if doc.get('metrics', {}).get('lastSeen')]
+    
+    first_seen = min(first_seen_times) if first_seen_times else None
+    last_seen = max(last_seen_times) if last_seen_times else None
+    
+    # Update the metrics in the combined document
+    combined['metrics'] = combined.get('metrics', {}).copy()
+    combined['metrics']['exec'] = combined['metrics'].get('exec', {}).copy()
+    combined['metrics']['exec']['count'] = total_exec_count
+    combined['metrics']['exec']['time'] = combined['metrics']['exec'].get('time', {}).copy()
+    combined['metrics']['exec']['time']['avg'] = avg_exec_time
+    combined['metrics']['exec']['time']['last'] = max_last_exec_time
+    combined['metrics']['exec']['docsExamined'] = combined['metrics']['exec'].get('docsExamined', {}).copy()
+    combined['metrics']['exec']['docsExamined']['avg'] = avg_docs_examined
+    combined['metrics']['exec']['docsReturned'] = combined['metrics']['exec'].get('docsReturned', {}).copy()
+    combined['metrics']['exec']['docsReturned']['avg'] = avg_docs_returned
+    combined['metrics']['exec']['usedSort'] = used_sort
+    combined['metrics']['exec']['usedDisk'] = used_disk
+    
+    if first_seen:
+        combined['metrics']['firstSeen'] = first_seen
+    if last_seen:
+        combined['metrics']['lastSeen'] = last_seen
+    
+    return combined
 
 @safe_execute
 def get_indexes(client, namespace):
