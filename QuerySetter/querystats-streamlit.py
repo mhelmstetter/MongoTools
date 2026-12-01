@@ -109,7 +109,7 @@ def parse_json_file(uploaded_file):
         return {"error": "parse_error", "message": f"Error parsing file: {str(e)}"}
 
 @safe_execute
-def display_query_stat(client, entry, matching_setting, show_rejection_filter, file_mode=False):
+def display_query_stat(client, entry, matching_setting, show_rejection_filter):
     query_shape = entry['key']['queryShape']
     command = query_shape.get('command', 'Unknown')
     
@@ -118,16 +118,36 @@ def display_query_stat(client, entry, matching_setting, show_rejection_filter, f
     with col1:
         st.write(f"Command: {command}")
         
+        # Extract and display fields
+        fields = []
         if command == 'find':
-            filter_content = query_shape.get('filter', {})
+            # For find operations, extract field names from filter
+            filter_doc = query_shape.get('filter', {})
+            fields = extract_field_names(filter_doc)
             st.write("Filter:")
-            st.json(filter_content)
+            st.json(filter_doc)
         elif command == 'aggregate':
+            # For aggregate operations, extract field names from pipeline
             pipeline = query_shape.get('pipeline', [])
+            for stage in pipeline:
+                if '$match' in stage:
+                    fields.extend(extract_field_names(stage['$match']))
+                if '$group' in stage:
+                    fields.extend(extract_field_names(stage['$group']))
+                if '$project' in stage:
+                    fields.extend(extract_field_names(stage['$project']))
+                if '$sort' in stage:
+                    fields.extend(extract_field_names(stage['$sort']))
             st.write("Pipeline:")
             st.json(pipeline)
         else:
             st.write("Unsupported command type")
+        
+        # Display the field names
+        fields = sorted(list(set(fields)))  # Remove duplicates and sort
+        if fields:
+            st.write("Fields:")
+            st.write(", ".join(fields))
 
         # Display sort information if present
         sort = query_shape.get('sort')
@@ -136,67 +156,100 @@ def display_query_stat(client, entry, matching_setting, show_rejection_filter, f
             st.json(sort)
 
     with col2:
-        # Get and display plan stages only in MongoDB mode
-        if not file_mode and client:
-            plan = get_explain_plan(client, entry)
-            if plan:
-                stages = get_plan_stages(plan)
-                with st.expander("Plan Stages", expanded=False):
-                    st.json(stages)
-                
-                # Display Winning Plan
-                winning_plan = plan.get('queryPlanner', {}).get('winningPlan', {})
-                with st.expander("Winning Plan", expanded=False):
-                    st.json(winning_plan)
-                
-                # Extract and display Indexes Used
-                indexes_used = extract_index_names(winning_plan)
-                if indexes_used:
-                    with st.expander("Indexes Used", expanded=False):
-                        for index_name in indexes_used:
-                            index_info = get_index_info(client, query_shape['cmdNs']['db'], 
-                                                        query_shape['cmdNs']['coll'], index_name)
-                            if index_info:
-                                st.json(index_info)
-                            else:
-                                st.write(f"Index information not found for: {index_name}")
-                
-                # Suggest index if COLLSCAN is present
-                if has_collscan(stages):
-                    filter_doc = query_shape.get('filter', {}) if command == 'find' else {}
-                    if command == 'aggregate':
-                        for stage in query_shape.get('pipeline', []):
-                            if '$match' in stage:
-                                filter_doc = stage['$match']
-                                break
-                    suggested_index = suggest_index(filter_doc, sort)
-                    with st.expander("Suggested Index", expanded=False):
-                        st.json(suggested_index)
-
-                # Create and display Rejection Filter if MongoDB version is 8+ and not already rejected
-                if (show_rejection_filter and command in ['find', 'aggregate'] and 
-                    not (matching_setting and matching_setting.get('settings', {}).get('reject', False))):
-                    if command == 'find':
-                        rep_query = create_representative_query(query_shape.get('filter', {}))
-                    else:  # aggregate
-                        rep_query = create_representative_query(query_shape.get('pipeline', []))
-                    
-                    rejection_filter = create_rejection_filter(query_shape, rep_query)
-                    
-                    with st.expander("Rejection Filter Mongosh Command", expanded=False):
-                        st.code(rejection_filter, language="javascript")
+        # Get and display execution metrics
+        metrics = entry.get('metrics', {})
+        exec_metrics = metrics.get('exec', {})
         
-        # Always display client details and metrics
-        with st.expander("Client Details", expanded=False):
-            st.json(entry['key'].get('client', {}))
+        # Create a metrics summary
+        exec_count = exec_metrics.get('count', 0)
+        avg_exec_time = exec_metrics.get('time', {}).get('avg', 0)
+        last_exec_time = exec_metrics.get('time', {}).get('last', 0)
+        
+        docs_examined = exec_metrics.get('docsExamined', {}).get('avg', 0)
+        docs_returned = exec_metrics.get('docsReturned', {}).get('avg', 0)
+        docs_ratio = docs_examined / docs_returned if docs_returned > 0 else 0
+        
+        used_sort = exec_metrics.get('usedSort', False)
+        used_disk = exec_metrics.get('usedDisk', False)
+        
+        first_seen = metrics.get('firstSeen', 'Unknown')
+        last_seen = metrics.get('lastSeen', 'Unknown')
+        
+        # Display the metrics summary
+        metrics_summary = {
+            "Execution Count": exec_count,
+            "Avg Execution Time (ms)": round(avg_exec_time, 2),
+            "Last Execution Time (ms)": round(last_exec_time, 2),
+            "Docs Examined/Returned": round(docs_ratio, 2),
+            "Used Sort": "Yes" if used_sort else "No",
+            "Used Disk": "Yes" if used_disk else "No",
+            "First Seen": first_seen,
+            "Last Seen": last_seen
+        }
+        
+        st.write("Metrics Summary:")
+        for key, value in metrics_summary.items():
+            st.write(f"{key}: {value}")
+        
+        # Get and display plan stages
+        plan = get_explain_plan(client, entry)
+        if plan:
+            stages = get_plan_stages(plan)
+            with st.expander("Plan Stages", expanded=False):
+                st.json(stages)
+            
+            # Display Winning Plan
+            winning_plan = plan.get('queryPlanner', {}).get('winningPlan', {})
+            with st.expander("Winning Plan", expanded=False):
+                st.json(winning_plan)
+            
+            # Extract and display Indexes Used
+            indexes_used = extract_index_names(winning_plan)
+            if indexes_used:
+                with st.expander("Indexes Used", expanded=False):
+                    for index_name in indexes_used:
+                        index_info = get_index_info(client, query_shape['cmdNs']['db'], 
+                                                   query_shape['cmdNs']['coll'], index_name)
+                        if index_info:
+                            st.json(index_info)
+                        else:
+                            st.write(f"Index information not found for: {index_name}")
+            
+            # Suggest index if COLLSCAN is present
+            if has_collscan(stages):
+                filter_doc = query_shape.get('filter', {}) if command == 'find' else {}
+                if command == 'aggregate':
+                    for stage in query_shape.get('pipeline', []):
+                        if '$match' in stage:
+                            filter_doc = stage['$match']
+                            break
+                suggested_index = suggest_index(filter_doc, sort)
+                with st.expander("Suggested Index", expanded=False):
+                    st.json(suggested_index)
 
-        with st.expander("Metrics", expanded=False):
-            st.json(entry.get('metrics', {}))
+        with st.expander("Client Details", expanded=False):
+            st.json(entry['key']['client'])
+
+        with st.expander("Full Metrics", expanded=False):
+            st.json(metrics)
 
         # Display matching Query Settings if available
         if matching_setting:
             with st.expander("Query Settings", expanded=False):
                 st.json(matching_setting)
+
+        # Create and display Rejection Filter if MongoDB version is 8+ and not already rejected
+        if (show_rejection_filter and command in ['find', 'aggregate'] and 
+            not (matching_setting and matching_setting.get('settings', {}).get('reject', False))):
+            if command == 'find':
+                rep_query = create_representative_query(query_shape.get('filter', {}))
+            else:  # aggregate
+                rep_query = create_representative_query(query_shape.get('pipeline', []))
+            
+            rejection_filter = create_rejection_filter(query_shape, rep_query)
+            
+            with st.expander("Rejection Filter Mongosh Command", expanded=False):
+                st.code(rejection_filter, language="javascript")
 
     st.markdown("---")  # Add a dividing line
 
